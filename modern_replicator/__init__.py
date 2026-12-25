@@ -7,7 +7,6 @@ import pwd
 import selectors
 import socketserver
 import ssl
-import sys
 import threading
 import time
 import urllib.parse
@@ -21,6 +20,7 @@ import click
 import xattr
 
 CHUNK = 128 * 1024
+UPSTREAM_TIMEOUT = 30
 DIRS: list[Path] = []
 ALLOWED_HOSTS = {"files.pythonhosted.org", "mirror.osbeck.com"}
 
@@ -85,11 +85,19 @@ class CacheEntry:
             else:
                 return False
 
-        print(self.cache_path, "from cache")
-        self.fd = open(self.cache_path, "rb")
-        self.length = self.cache_path.stat().st_size
-        self.sofar = self.length
-        self.mmap = mmap.mmap(self.fd.fileno(), self.length, prot=mmap.PROT_READ)
+        # print(self.cache_path, "from cache")
+        fd = open(self.cache_path, "rb")
+        try:
+            length = os.fstat(fd.fileno()).st_size
+            mapping = (
+                mmap.mmap(fd.fileno(), length, prot=mmap.PROT_READ) if length else None
+            )
+        except Exception:
+            fd.close()
+            raise
+        self.fd = fd
+        self.mmap = mapping
+        self.length = self.sofar = length
         self.mmap_created.set()
         self.file_complete.set()
         return True
@@ -101,11 +109,13 @@ class CacheEntry:
         self.mmap_created.wait()
         if self.download_error.is_set():
             return
-        assert self.fd is not None, "send_to_client only after fd set"
-        assert self.mmap is not None, "send_to_client only after mmap set"
         if stop is None:
             stop = self.length
         assert stop is not None
+        if cur == stop:
+            return
+        assert self.fd is not None, "send_to_client only after fd set"
+        assert self.mmap is not None, "send_to_client only after mmap set"
         while True:
             if cur == stop:
                 break
@@ -116,7 +126,9 @@ class CacheEntry:
             rem = min(rem, CHUNK)
 
             if rem <= 0:
-                time.sleep(0.01)
+                # The upstream socket timeout ends stalled downloads. A range
+                # near the end may legitimately wait much longer than one second.
+                time.sleep(0.1)
                 continue
             chunk = self.mmap[cur : cur + rem]
 
@@ -145,26 +157,29 @@ class CacheEntry:
                 else:
                     self.fd = open(incomplete, "r+b", buffering=0)
 
-                self.mmap = mmap.mmap(self.fd.fileno(), length)
+                if length != 0:
+                    self.mmap = mmap.mmap(self.fd.fileno(), length)
                 self.sofar = start
                 self.mmap_created.set()
+                # HTTPResponse.read waits to fill CHUNK; read1 publishes bytes
+                # as they arrive instead of starving clients on slow links.
+                read_chunk = getattr(rfile, "read1", rfile.read)
                 while True:
-                    chunk = rfile.read(CHUNK)
+                    chunk = read_chunk(CHUNK)
                     if not chunk:
                         break
+                    assert self.mmap is not None, "data for an empty file"
                     self.mmap[cur : cur + len(chunk)] = chunk
                     cur += len(chunk)
                     # print(cur, self.fd.tell())
                     self.sofar = cur
-                    sys.stderr.write(".")
-                    sys.stderr.flush()
 
             if cur == length:
                 # rename and notify
-                print("Rename", cur, length)
                 incomplete = self.cache_path.as_posix() + ".incomplete"
                 h = Hasher()
                 for i in range(0, length, CHUNK):
+                    assert self.mmap is not None
                     h.update(self.mmap[i : i + CHUNK])
                 h.save(incomplete)
                 xattr.setxattr(incomplete, "user.xdg.origin", self.url.encode("utf-8"))
@@ -172,18 +187,24 @@ class CacheEntry:
                 self.file_complete.set()
                 return
         except Exception:
-            pass
+            logging.exception("Download failed for %s at %d/%d", self.url, cur, length)
 
-        print("ERROR", cur, length)
-        self.mmap_created.set()  # unblock any waiters so they can see download_error
+        self.fail_download()
+
+    def fail_download(self) -> None:
+        # Publish failure before waking readers. Keep ownership of the path
+        # until cleanup finishes so an old worker cannot unlink a new download.
         self.download_error.set()
+        self.mmap_created.set()
         with ACTIVE_CACHE_LOCK:
+            try:
+                os.unlink(self.cache_path.as_posix() + ".incomplete")
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logging.exception("Cannot remove partial download %s", self.url)
             if ACTIVE_CACHE.get(self.url) is self:
                 del ACTIVE_CACHE[self.url]
-        try:
-            os.unlink(self.cache_path.as_posix() + ".incomplete")
-        except OSError:
-            pass
 
 
 def parse_range(header: str, length: int) -> tuple[int, int] | None:
@@ -248,18 +269,22 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     req = urllib.request.Request(url)
                     if start:
                         req.add_header("Range", f"bytes={start}-")
-                    resp = urllib.request.urlopen(req)
-                    if start and resp.status == 206:
-                        length = int(resp.headers["Content-Range"].split("/")[-1])
-                    else:
-                        length = int(resp.headers["content-length"])
-                        start = 0
+                    resp = urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT)
+                    try:
+                        if start and resp.status == 206:
+                            length = int(resp.headers["Content-Range"].split("/")[-1])
+                        else:
+                            length = int(resp.headers["content-length"])
+                            start = 0
+                        threading.Thread(
+                            target=ce.save_to_disk,
+                            args=(resp, length, start),
+                        ).start()
+                    except Exception:
+                        resp.close()
+                        ce.fail_download()
+                        raise
                     ce.length = length
-
-                    threading.Thread(
-                        target=ce.save_to_disk,
-                        args=(resp, length, start),
-                    ).start()
 
         assert ce.length is not None
         header = self.headers.get("Range")
