@@ -94,21 +94,28 @@ class CacheEntry:
         self.file_complete.set()
         return True
 
-    def send_to_client(self, wfile: io.BufferedIOBase, cur: int = 0) -> None:
+    def send_to_client(
+        self, wfile: io.BufferedIOBase, cur: int = 0, stop: int | None = None
+    ) -> None:
+        """Write bytes [cur, stop) to wfile, waiting for the download to reach them."""
         self.mmap_created.wait()
         if self.download_error.is_set():
             return
         assert self.fd is not None, "send_to_client only after fd set"
         assert self.mmap is not None, "send_to_client only after mmap set"
+        if stop is None:
+            stop = self.length
+        assert stop is not None
         while True:
-            if cur == self.length and self.file_complete.is_set():
-                # print("bail")
+            if cur == stop:
                 break
             if self.download_error.is_set():
                 break
-            rem = min(self.sofar - cur, CHUNK)
+            # Negative while a range starts beyond what has been downloaded.
+            rem = min(self.sofar, stop) - cur
+            rem = min(rem, CHUNK)
 
-            if rem == 0:
+            if rem <= 0:
                 time.sleep(0.01)
                 continue
             chunk = self.mmap[cur : cur + rem]
@@ -179,6 +186,36 @@ class CacheEntry:
             pass
 
 
+def parse_range(header: str, length: int) -> tuple[int, int] | None:
+    """
+    Map a Range header to the half-open byte interval [a, b) of a file.
+
+    Returns None if the header is malformed and should be ignored.  Raises
+    ValueError if the range cannot be satisfied; multiple ranges and units
+    other than bytes count as unsatisfiable.
+    """
+    unit, sep, rest = header.partition("=")
+    if not sep:
+        return None
+    if unit != "bytes" or "," in rest:
+        raise ValueError(header)
+    first, sep, last = rest.strip().partition("-")
+    if not sep or not (first or last):
+        return None
+    if not all(x.isdecimal() for x in (first, last) if x):
+        return None
+
+    if not first:  # bytes=-{suffix length}
+        a, b = max(length - int(last), 0), length
+    else:  # bytes={first}- or bytes={first}-{last}
+        a = int(first)
+        b = min(int(last) + 1, length) if last else length
+
+    if a >= b:
+        raise ValueError(header)
+    return a, b
+
+
 ACTIVE_CACHE: weakref.WeakValueDictionary[str, CacheEntry] = (
     weakref.WeakValueDictionary()
 )
@@ -225,11 +262,28 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     ).start()
 
         assert ce.length is not None
-        self.send_response(200)
+        header = self.headers.get("Range")
+        try:
+            span = parse_range(header, ce.length) if header else None
+        except ValueError:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{ce.length}")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+
+        if span is None:
+            a, b = 0, ce.length
+            self.send_response(200)
+        else:
+            a, b = span
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {a}-{b - 1}/{ce.length}")
         self.send_header("Connection", "close")
-        self.send_header("Content-Length", str(ce.length))
+        self.send_header("Content-Length", str(b - a))
         self.end_headers()
-        ce.send_to_client(self.wfile)
+        ce.send_to_client(self.wfile, a, b)
 
 
 def coserv(*servers: ThreadingHTTPServer) -> None:
