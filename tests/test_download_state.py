@@ -2,6 +2,7 @@
 
 import io
 import threading
+from email.message import Message
 from unittest.mock import patch
 
 import pytest
@@ -97,3 +98,69 @@ def test_empty_download(ce):
     assert ce.file_complete.is_set()
     ce.send_to_client(io.BytesIO())
     assert ce.cache_path.read_bytes() == b""
+
+
+def test_waiter_does_not_reuse_failed_entry(ce):
+    """A request queued behind a failed one retries on a new cache entry."""
+    queued = threading.Event()
+
+    class Watched(threading.Condition):
+        entries = 0
+
+        def __enter__(self):
+            self.entries += 1
+            if self.entries == 2:
+                queued.set()
+            return super().__enter__()
+
+    class Response(io.BytesIO):
+        status = 200
+
+        def __init__(self, headers):
+            super().__init__(b"data")
+            self.headers = Message()
+            for name, value in headers.items():
+                self.headers[name] = value
+
+    responses = [Response({}), Response({"content-length": "4"})]
+
+    def urlopen(req, timeout):
+        assert queued.wait(5)
+        return responses.pop(0)
+
+    class Connection:
+        def __init__(self):
+            self.rfile = io.BytesIO(
+                b"GET /state-test HTTP/1.0\r\nHost: files.pythonhosted.org\r\n\r\n"
+            )
+            self.wfile = io.BytesIO()
+
+        def makefile(self, mode, bufsize):
+            return self.rfile if "r" in mode else self.wfile
+
+        def sendall(self, b):
+            self.wfile.write(b)
+
+    connections = [Connection(), Connection()]
+    errors = []
+
+    def request(conn):
+        try:
+            m.ProxyHandler(conn, ("127.0.0.1", 1234), None)
+        except TypeError as e:  # no Content-Length
+            errors.append(e)
+
+    ce.have_length = Watched()
+    m.ACTIVE_CACHE[ce.url] = ce
+    with patch.object(m.urllib.request, "urlopen", urlopen):
+        threads = [threading.Thread(target=request, args=(c,)) for c in connections]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+
+    assert len(errors) == 1
+    replies = sorted(c.wfile.getvalue() for c in connections)
+    assert replies[0] == b""
+    assert replies[1].startswith(b"HTTP/1.0 200")
+    assert replies[1].endswith(b"\r\n\r\ndata")

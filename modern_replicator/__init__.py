@@ -255,36 +255,42 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
-        with ACTIVE_CACHE_LOCK:
-            ce = ACTIVE_CACHE.get(url)
-            if ce is None:
-                ce = ACTIVE_CACHE[url] = CacheEntry(url)
+        while True:
+            with ACTIVE_CACHE_LOCK:
+                ce = ACTIVE_CACHE.get(url)
+                if ce is None:
+                    ce = ACTIVE_CACHE[url] = CacheEntry(url)
 
-        with ce.have_length:
-            if ce.length is None:
-                cached = ce.check_already_cached()
+            with ce.have_length:
+                if ce.download_error.is_set():
+                    continue  # failed while we waited; it is being evicted
+                if ce.length is None:
+                    cached = ce.check_already_cached()
 
-                if not cached:
-                    start = ce.find_incomplete()
-                    req = urllib.request.Request(url)
-                    if start:
-                        req.add_header("Range", f"bytes={start}-")
-                    resp = urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT)
-                    try:
-                        if start and resp.status == 206:
-                            length = int(resp.headers["Content-Range"].split("/")[-1])
-                        else:
-                            length = int(resp.headers["content-length"])
-                            start = 0
-                        threading.Thread(
-                            target=ce.save_to_disk,
-                            args=(resp, length, start),
-                        ).start()
-                    except Exception:
-                        resp.close()
-                        ce.fail_download()
-                        raise
-                    ce.length = length
+                    if not cached:
+                        start = ce.find_incomplete()
+                        req = urllib.request.Request(url)
+                        if start:
+                            req.add_header("Range", f"bytes={start}-")
+                        resp = urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT)
+                        try:
+                            if start and resp.status == 206:
+                                length = int(
+                                    resp.headers["Content-Range"].split("/")[-1]
+                                )
+                            else:
+                                length = int(resp.headers["content-length"])
+                                start = 0
+                            threading.Thread(
+                                target=ce.save_to_disk,
+                                args=(resp, length, start),
+                            ).start()
+                        except Exception:
+                            resp.close()
+                            ce.fail_download()
+                            raise
+                        ce.length = length
+            break
 
         assert ce.length is not None
         header = self.headers.get("Range")
